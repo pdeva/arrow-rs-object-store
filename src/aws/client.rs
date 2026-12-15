@@ -588,13 +588,12 @@ impl S3Client {
 
         builder = builder.header(SHA256_CHECKSUM, BASE64_STANDARD.encode(digest));
 
-        // S3 *requires* DeleteObjects to include a Content-MD5 header:
+        // Directory buckets accept the SHA-256 checksum above. General purpose
+        // buckets and some S3-compatible stores require Content-MD5 as well.
         // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
-        // >   "The Content-MD5 request header is required for all Multi-Object Delete requests"
-        // Some platforms, like MinIO, enforce this requirement and fail requests without the header.
-        let mut hasher = Md5::new();
-        hasher.update(&body);
-        builder = builder.header("Content-MD5", BASE64_STANDARD.encode(hasher.finalize()));
+        if !self.config.is_s3_express() {
+            builder = builder.header("Content-MD5", BASE64_STANDARD.encode(Md5::digest(&body)));
+        }
 
         let response = builder
             .header(CONTENT_TYPE, "application/xml")
@@ -1208,6 +1207,77 @@ mod tests {
 
         assert!(result.is_ok());
         mock.shutdown().await;
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_bulk_delete_checksums() {
+        use http_body_util::BodyExt;
+
+        for express in [false, true] {
+            let mock = MockServer::new().await;
+            let mut config = default_headers_config(&mock);
+            if express {
+                config.session_provider = Some(Arc::clone(&config.credentials));
+            }
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let result = "<DeleteResult><Deleted><Key>ok</Key></Deleted>\
+                          <Error><Key>denied</Key><Code>AccessDenied</Code>\
+                          <Message>Access denied</Message></Error></DeleteResult>";
+            for (status, response) in [(503, ""), (200, result)] {
+                let tx = tx.clone();
+                mock.push_async_fn(move |req| async move {
+                    let (parts, body) = req.into_parts();
+                    tx.send((parts.headers, body.collect().await.unwrap().to_bytes()))
+                        .unwrap();
+                    Response::builder()
+                        .status(status)
+                        .body(response.into())
+                        .unwrap()
+                });
+            }
+
+            let client = S3Client::new(config, HttpClient::new(reqwest::Client::new()));
+            let paths = vec![Path::from("ok"), Path::from("denied")];
+            let deleted = client.bulk_delete_request(paths).await.unwrap();
+            assert_eq!(deleted[0].as_ref().unwrap(), &Path::from("ok"));
+            assert!(
+                deleted[1]
+                    .as_ref()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("AccessDenied")
+            );
+
+            // Check the original request and the retry outside the mock handler.
+            for _ in 0..2 {
+                let (headers, body) = rx.try_recv().unwrap();
+                let mut sha256 = client
+                    .config
+                    .crypto()
+                    .unwrap()
+                    .digest(DigestAlgorithm::Sha256)
+                    .unwrap();
+                sha256.update(&body);
+                assert_eq!(
+                    headers[SHA256_CHECKSUM],
+                    BASE64_STANDARD.encode(sha256.finish().unwrap())
+                );
+                let auth = headers[AUTHORIZATION].to_str().unwrap();
+                assert!(auth.contains(SHA256_CHECKSUM));
+                assert_eq!(auth.contains("content-md5"), !express);
+                if express {
+                    assert!(!headers.contains_key("content-md5"));
+                } else {
+                    assert_eq!(
+                        headers["content-md5"],
+                        BASE64_STANDARD.encode(Md5::digest(&body))
+                    );
+                }
+            }
+            mock.shutdown().await;
+        }
     }
 
     /// `(method, path, query)` captured for assertion outside the mock closure.
